@@ -458,8 +458,8 @@ instead of aborting the whole report; see
 
 | Strategy | File | Status | Order Type | Allowed Regimes | Sleeve |
 |---|---|---|---|---|---|
-| SMA Crossover | `sma_crossover.py` | **Paper Trading** | MARKET | TRENDING, RANGING | 30% (equity) |
-| RSI Reversion | `rsi_reversion.py` | **Paper Trading** | LIMIT | All (`allowed_regimes=None`) | 15% (equity) |
+| SMA Crossover | `sma_crossover.py` | **Paper Trading** | MARKET | TRENDING, RANGING | 25% (equity) |
+| RSI Reversion | `rsi_reversion.py` | **Paper Trading** | LIMIT | All (`allowed_regimes=None`) | 20% (equity) |
 | Donchian Breakout | `donchian_breakout.py` | **Paper Trading** | STOP_LIMIT | TRENDING, RANGING, VOLATILE | 15% (equity) |
 | Leveraged Trend (SPXL/TQQQ/TECL/SOXL) | `leveraged_trend.py` | **Paper Trading** | MARKET | All | 25% (equity, no stretch) |
 | SPY Options RSI Reversion | `spy_options_reversion.py` | **Paper Trading** | DAY LIMIT (async) | TRENDING, RANGING | 15% (isolated) |
@@ -480,8 +480,8 @@ Max one position    = effective_budget × max_position_pct_of_sleeve
 ```
 
 At $100k equity, 80% deployable gross, and an 85/15 pool split:
-- SMA target sleeve: $100k × 0.80 × 0.30 = $24,000 → up to $11,040 in one position when stretched
-- RSI target sleeve: $100k × 0.80 × 0.15 = $12,000 → up to $5,520 in one position when stretched
+- SMA target sleeve: $100k × 0.80 × 0.25 = $20,000 → up to $9,200 in one position when stretched
+- RSI target sleeve: $100k × 0.80 × 0.20 = $16,000 → up to $7,360 in one position when stretched
 - Donchian target sleeve: $100k × 0.80 × 0.15 = $12,000 → up to $5,520 in one position when stretched
 - Leveraged Trend sleeve: $100k × 0.80 × 0.25 = $20,000 → $5,000 per position, no stretch
 - SPY options sleeve: $100k × 0.80 × 0.05 = $4,000 isolated → one position max

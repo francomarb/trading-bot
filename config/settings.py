@@ -761,8 +761,8 @@ STRATEGY_VERSIONS: dict[str, str] = {
 #
 # Example at $100k equity and 80% deployable gross:
 #   deployable capital = $80,000
-#   SMA target budget  = $80,000 × 0.30 = $24,000
-#   40% concentration  = $9,600 max notional in one SMA position
+#   SMA target budget  = $80,000 × 0.25 = $20,000
+#   40% concentration  = $8,000 max notional in one SMA position
 #
 # Equity strategies may stretch up to 115% of target while total deployable
 # utilization remains below 80%, borrowing only from idle equity-pool capital.
@@ -785,7 +785,7 @@ STRATEGY_ALLOCATIONS: dict[str, dict] = {
     # docs/allocator_risk_target_reconciliation.md §9. MAX_POSITION_PCT
     # remains the global hard ceiling above these.
     "sma_crossover": {
-        "target_pct": 0.30,
+        "target_pct": 0.25,
         "type": "equity",
         "priority": 3,
         "can_stretch": True,
@@ -797,7 +797,7 @@ STRATEGY_ALLOCATIONS: dict[str, dict] = {
         "risk_per_trade_pct": 0.006,
     },
     "rsi_reversion": {
-        "target_pct": 0.15,
+        "target_pct": 0.20,
         "type": "equity",
         "priority": 1,
         "can_stretch": True,

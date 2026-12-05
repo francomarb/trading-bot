@@ -50,7 +50,7 @@ classifying the macro BEAR state from SPY. The 200 SMA is a *structural gate*;
 | Order type | MARKET | `SMACrossover.preferred_order_type` |
 | Regime gate | `TRENDING`, `RANGING` only | `settings.STRATEGY_ALLOWED_REGIMES` |
 | Edge filter | `SMAEdgeFilter` + `SectorMomentumFilter` | `forward_test.py:210-216` |
-| Sleeve weight | 0.30 of deployable capital (target) | `settings.STRATEGY_ALLOCATIONS["sma_crossover"]["target_pct"]` |
+| Sleeve weight | 0.25 of deployable capital (target) | `settings.STRATEGY_ALLOCATIONS["sma_crossover"]["target_pct"]` |
 | ATR stop | `entry − 2.0 × ATR(14)` (static) | `settings.ATR_STOP_MULTIPLIER` |
 | Watchlist | 100 ranked v3 names plus lifecycle preservation | `config/settings.py` |
 | Stop time-in-force | GTC (attached DAY child → confirmed cancel/rebuild as standalone GTC) | `engine/trader.py` |

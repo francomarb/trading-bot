@@ -43,7 +43,7 @@ can approve live inclusion.
 | Status | **Paper Trading** |
 | Sleeve weight | 30% of deployable gross capital |
 | Max positions | 8 |
-| Per-position budget | **$9,600** baseline at $100k paper equity (`max_position_pct_of_sleeve` 0.40 × $24k target sleeve); **up to $11,040** when allocator stretch applies — `can_stretch: True` raises the effective sleeve to $27,600 while utilization < 80% and the equity pool has slack |
+| Per-position budget | **$8,000** baseline at $100k paper equity (40% of the $20,000 sleeve), or **up to $9,200** when the allocator stretches the sleeve to $23,000 |
 
 **Signal logic:**
 - **Entry:** Fast SMA crosses *above* slow SMA (bullish crossover)
@@ -218,7 +218,7 @@ RSI mean reversion profits when prices snap back from extremes. It performs well
 | Status | **Paper Trading** |
 | Sleeve weight | 15% of deployable gross capital |
 | Max positions | **8** (`hard_max_positions`) |
-| Per-position budget | **$4,800** baseline at $100k paper equity (`max_position_pct_of_sleeve` 0.40 × $12k target sleeve); **up to $5,520** when allocator stretch applies — `can_stretch: True` raises the effective sleeve to $13,800 while utilization < 80% and the equity pool has slack |
+| Per-position budget | **$6,400** baseline at $100k paper equity (40% of the $16,000 sleeve), or **up to $7,360** when the allocator stretches the sleeve to $18,400 |
 | Activated | 2026-05-01 |
 
 `config/settings.py` is the source of truth; see
@@ -582,13 +582,13 @@ CAPITAL_POOLS = {
 
 STRATEGY_ALLOCATIONS = {
     "sma_crossover": {
-        "target_pct": 0.30, "type": "equity", "priority": 3,
+        "target_pct": 0.25, "type": "equity", "priority": 3,
         "can_stretch": True, "hard_max_positions": 8,
         "max_position_pct_of_sleeve": 0.40,
         "risk_per_trade_pct": 0.006,   # 11.48: 0.60% of equity risk-to-stop
     },
     "rsi_reversion": {
-        "target_pct": 0.15, "type": "equity", "priority": 1,
+        "target_pct": 0.20, "type": "equity", "priority": 1,
         "can_stretch": True, "hard_max_positions": 8,
         "max_position_pct_of_sleeve": 0.40,
         "risk_per_trade_pct": 0.0025,  # 11.48: 0.25% of equity risk-to-stop
@@ -620,8 +620,8 @@ At $100k paper equity:
 - Gross ceiling: $100k × 0.80 = $80,000
 - Equity pool: $80k × 0.85 = $68,000 shared by SMA / RSI / Donchian / Leveraged Trend
 - Options vault: $80k × 0.15 = $12,000 for SPY Options while Credit Spread is disabled (isolated, never stretches)
-- SMA target sleeve: $80k × 0.30 = $24,000, stretch cap $27,600, baseline max single position $9,600
-- RSI target sleeve: $80k × 0.15 = $12,000, stretch cap $13,800, baseline max single position $4,800
+- SMA target sleeve: $80k × 0.25 = $20,000, stretch cap $23,000, baseline max single position $8,000
+- RSI target sleeve: $80k × 0.20 = $16,000, stretch cap $18,400, baseline max single position $6,400
 - Donchian target sleeve: $80k × 0.15 = $12,000, stretch cap $13,800, baseline max single position $4,800
 - Leveraged Trend target sleeve: $80k × 0.25 = $20,000, no stretch, max single position $5,000
 - Options (single-leg) target sleeve: $80k × 0.15 = $12,000, isolated, no stretch

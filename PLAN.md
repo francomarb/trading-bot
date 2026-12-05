@@ -35,12 +35,16 @@ Current allocation model:
 
 | Pool | Share of deployable capital | Sleeves |
 |---|---:|---|
-| `equity` | 85% | SMA 30%, RSI 15%, Donchian 15%, Leveraged Trend 25% |
+| `equity` | 85% | SMA 25%, RSI 20%, Donchian 15%, Leveraged Trend 25% |
 | `isolated_options` | 15% | SPY Options 15%; Credit Spread 0% while disabled |
 
 This reallocation is a new SPY-options configuration cohort, not evidence that
 the strategy is profitable or ready for live capital. Re-enable credit spread
 only after checking broker positions and open MLEG orders.
+
+The 2026-12-05 configuration moves five percentage points of deployable
+capital from SMA to RSI. After restart, track new entries under the resulting
+configuration hashes separately from earlier paper cohorts.
 
 ---
 
