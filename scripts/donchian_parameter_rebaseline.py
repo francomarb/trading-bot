@@ -16,6 +16,7 @@ if str(ROOT) not in sys.path:
 
 from backtest.donchian_portfolio_sim import PortfolioResult, simulate_portfolio
 from config.settings import DONCHIAN_TARGET_POOL_SIZE, DONCHIAN_WATCHLIST
+from data.fetcher import read_cached_parquet
 from scripts.donchian_trail_compare import classify_spy_regime, load_bars
 
 VARIANTS = ((20, 10), (30, 10), (30, 15), (55, 20))
@@ -24,10 +25,11 @@ HOLDOUT_YEARS = tuple(range(2021, 2026))
 
 def load_cached_sip_bars(symbol: str) -> pd.DataFrame | None:
     """Load the already-warmed SIP daily cache without provider refreshes."""
-    path = Path("data/historical/sip") / f"{symbol.upper()}_1Day_all.parquet"
-    if not path.exists():
+    root = Path("data/historical")
+    frame = read_cached_parquet(root / "sip" / f"{symbol.upper()}_1Day_all.parquet", root, symbol)
+    if frame is None:
         return None
-    frame = pd.read_parquet(path).sort_index()
+    frame = frame.sort_index()
     required = ["open", "high", "low", "close", "volume"]
     if not set(required).issubset(frame.columns):
         return None

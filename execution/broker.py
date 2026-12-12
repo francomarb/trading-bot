@@ -49,6 +49,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
 from typing import TYPE_CHECKING, Callable
+from urllib.parse import quote
 
 if TYPE_CHECKING:
     from execution.stream import StreamManager
@@ -72,6 +73,8 @@ with warnings.catch_warnings():
     from alpaca.common.exceptions import APIError
     from alpaca.trading.client import TradingClient
     from alpaca.trading.enums import (
+        AssetClass,
+        AssetStatus,
         OrderClass as AlpacaOrderClass,
         OrderSide as AlpacaOrderSide,
         OrderStatus as AlpacaOrderStatus,
@@ -80,6 +83,7 @@ with warnings.catch_warnings():
         TimeInForce,
     )
     from alpaca.trading.requests import (
+        GetAssetsRequest,
         GetOrderByIdRequest,
         GetOrdersRequest,
         GetPortfolioHistoryRequest,
@@ -310,6 +314,25 @@ class AlpacaBroker:
     The instance is cheap; create one per session. Tests inject a mock client
     via the `client` constructor argument.
     """
+
+    def active_equity_asset_ids(self) -> dict[str, str]:
+        """Read current Alpaca asset IDs with one catalog request."""
+        # Use the SDK transport directly. Validation of the full Asset model
+        # can reject the entire catalog when Alpaca adds an exchange enum.
+        request = GetAssetsRequest(
+            asset_class=AssetClass.US_EQUITY, status=AssetStatus.ACTIVE,
+        )
+        assets = self._api.get("/assets", request.to_request_fields())
+        return {asset["symbol"]: str(uuid.UUID(asset["id"])) for asset in assets}
+
+    def current_equity_asset_id(self, symbol: str) -> str:
+        """Verify the active asset ID before resolving a historical cache."""
+        asset = self._api.get(f"/assets/{quote(symbol, safe='')}")
+        if asset["status"] != AssetStatus.ACTIVE or asset["class"] != AssetClass.US_EQUITY:
+            raise ValueError(f"{symbol}: Alpaca does not report an active US equity")
+        if asset["symbol"] != symbol:
+            raise ValueError(f"{symbol}: Alpaca returned a different symbol")
+        return str(uuid.UUID(asset["id"]))
 
     def __init__(
         self,

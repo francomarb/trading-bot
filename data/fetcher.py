@@ -22,6 +22,7 @@ SDK: alpaca-py (official, replaces deprecated alpaca-trade-api).
 
 from __future__ import annotations
 
+import fcntl
 import json
 import math
 import os
@@ -44,6 +45,7 @@ from requests.exceptions import ConnectionError as RequestsConnectionError
 from requests.exceptions import Timeout as RequestsTimeout
 
 from config import settings
+from data import cache_identity
 from config.settings import (
     ALPACA_API_KEY,
     ALPACA_SECRET_KEY,
@@ -64,6 +66,11 @@ CACHE_DIR = Path(__file__).resolve().parent / "historical"
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
 OHLCV_COLS = ["open", "high", "low", "close", "volume"]
+
+# Include completed sessions on both sides of weekends and market holidays.
+_ADJUSTED_DAILY_OVERLAP = timedelta(days=7)
+_PRICE_REBASE_MIN_CHANGE = 0.01
+_PRICE_REBASE_RATIO_TOLERANCE = 0.005
 
 # Alpaca publishes a session's daily bar only after the regular market opens:
 # 13:30 UTC during daylight time and 14:30 UTC during standard time. Cache
@@ -627,7 +634,11 @@ def _read_cache(symbol: str, timeframe: str, adjustment: str, feed: str) -> pd.D
         # Parquet round-trip should preserve tz, but belt-and-suspenders.
         if isinstance(df.index, pd.DatetimeIndex) and df.index.tz is None:
             df.index = df.index.tz_localize("UTC")
-        return _validate(df, symbol)
+        df = _validate(df, symbol)
+        listing_start = settings.HISTORICAL_TICKER_LISTING_STARTS.get(symbol.upper())
+        if listing_start is not None and not df.empty:
+            df = df.loc[df.index >= listing_start]
+        return df
     except Exception as exc:
         quarantined = _quarantine_cache_files(path, meta_path)
         logger.error(
@@ -635,6 +646,18 @@ def _read_cache(symbol: str, timeframe: str, adjustment: str, feed: str) -> pd.D
             f"({type(exc).__name__}: {exc}); files={quarantined or 'none'}"
         )
         return pd.DataFrame()
+
+
+def read_cached_parquet(path: Path, root: Path, symbol: str) -> pd.DataFrame | None:
+    """Read an exact cache file for offline analysis with the identity gate."""
+    with cache_identity.cache_lock(root, symbol.upper()):
+        floor = cache_identity.listing_start(root, symbol.upper())
+        if not path.exists():
+            return None
+        frame = pd.read_parquet(path)
+        if floor is not None:
+            frame = frame.loc[pd.to_datetime(frame.index, utc=True) >= floor]
+        return frame
 
 
 def _quarantine_cache_files(*paths: Path) -> list[str]:
@@ -875,6 +898,9 @@ def _fetch_bars_api(
 
     keep = [c for c in OHLCV_COLS if c in bars.columns]
     bars = bars[keep]
+    listing_start = settings.HISTORICAL_TICKER_LISTING_STARTS.get(symbol.upper())
+    if listing_start is not None:
+        bars = bars.loc[bars.index >= listing_start]
     return bars
 
 
@@ -916,6 +942,29 @@ def fetch_symbol(
     if start >= end:
         raise ValueError(f"start ({start}) must be < end ({end})")
 
+    with cache_identity.cache_lock(CACHE_DIR, symbol.upper()):
+        listing_start = cache_identity.listing_start(CACHE_DIR, symbol.upper())
+        return _fetch_with_identity(
+            symbol, start, end, timeframe, adjustment, feed, use_cache, listing_start,
+        )
+
+
+def _fetch_with_identity(
+    symbol: str,
+    start: datetime,
+    end: datetime,
+    timeframe: str,
+    adjustment: str,
+    feed: str,
+    use_cache: bool,
+    listing_start: datetime | None,
+) -> tuple[pd.DataFrame, FetchStats]:
+    """Clamp and fetch a normalized request while holding its identity lock."""
+    if listing_start is not None:
+        if end <= listing_start:
+            return pd.DataFrame(), FetchStats(symbol, 0, 0, 0)
+        start = max(start, listing_start)
+
     # Basic Alpaca tier rule: SIP historical queries are only allowed for
     # bars whose timestamp is at least 15 minutes old. Real-time SIP needs
     # the Algo Trader Plus subscription. For backtests / offline analysis
@@ -946,10 +995,46 @@ def fetch_symbol(
                     f"available."
                 )
 
+    check_rebase = use_cache and timeframe == "1Day" and adjustment in {"all", "split"}
+    if check_rebase:
+        # The dashboard and engine share this cache. Serialize the comparison
+        # and replacement so an ordinary tail write cannot undo a rebuild.
+        lock_path = _cache_path(symbol, timeframe, adjustment, feed).with_suffix(".lock")
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with lock_path.open("a") as cache_lock:
+            fcntl.flock(cache_lock, fcntl.LOCK_EX)
+            return _fetch_symbol_window(
+                symbol, start, end, timeframe, adjustment, feed, use_cache,
+                check_rebase=True, listing_start=listing_start,
+            )
+    return _fetch_symbol_window(
+        symbol, start, end, timeframe, adjustment, feed, use_cache,
+        check_rebase=False, listing_start=listing_start,
+    )
+
+
+def _fetch_symbol_window(
+    symbol: str,
+    start: datetime,
+    end: datetime,
+    timeframe: str,
+    adjustment: str,
+    feed: str,
+    use_cache: bool,
+    *,
+    check_rebase: bool,
+    listing_start: datetime | None,
+) -> tuple[pd.DataFrame, FetchStats]:
+    """Fetch and publish one normalized cache request."""
     cached = _read_cache(symbol, timeframe, adjustment, feed) if use_cache else pd.DataFrame()
     cov_start, cov_end = (
         _read_meta(symbol, timeframe, adjustment, feed) if use_cache else (None, None)
     )
+    if listing_start is not None:
+        if not cached.empty:
+            cached = cached.loc[cached.index >= listing_start]
+        if cov_start is not None:
+            cov_start = max(cov_start, listing_start)
 
     # Clamp a future-dated covered_end to now so a backtest or verify script
     # that fetched with end=<far future> can't lock out the live fetcher.
@@ -977,6 +1062,18 @@ def fetch_symbol(
     # as covered even though the bar never arrived, locking it out permanently.
     effective_cov_end = cov_end - bar_interval if cov_end is not None else None
     missing_ranges = _missing_ranges(cov_start, effective_cov_end, start, end)
+    if (
+        check_rebase
+        and not cached.empty
+        and cov_start is not None
+        and effective_cov_end is not None
+        and end > effective_cov_end
+    ):
+        # Widen the existing tail request, even when the caller only needs
+        # new bars. Comparing the same completed session avoids comparing
+        # today's price move to yesterday's close.
+        overlap_start = max(cached.index[0], cov_end - _ADJUSTED_DAILY_OVERLAP)
+        missing_ranges[-1] = (min(missing_ranges[-1][0], overlap_start), end)
 
     # Interval coverage is blind to gaps in the MIDDLE of a covered range
     # (PLAN 11.52). Diff what we hold against a real session calendar and
@@ -1007,6 +1104,8 @@ def fetch_symbol(
             symbol, timeframe, rng_start, rng_end, adjustment, feed
         )
         api_calls += 1
+        if listing_start is not None and not frame.empty:
+            frame = frame.loc[frame.index >= listing_start]
         if not frame.empty:
             fetched_frames.append(frame)
 
@@ -1017,7 +1116,43 @@ def fetch_symbol(
 
     if fetched_frames:
         new_data = pd.concat(fetched_frames)
-        merged = pd.concat([cached, new_data]) if not cached.empty else new_data
+        if new_data.index.has_duplicates:
+            new_data = new_data.loc[~new_data.index.duplicated(keep="last")]
+        revised = (
+            _rebased_daily_sessions(cached, new_data, now_utc.date())
+            if check_rebase else pd.DatetimeIndex([])
+        )
+        if len(revised):
+            logger.warning(
+                f"{symbol}: {feed} {adjustment} daily price history was revised "
+                f"at {revised[-1].date()}; refreshing the full cache"
+            )
+            # Preserve cached history beyond a narrower caller window as well.
+            refresh_end = max(end, cached.index[-1])
+            merged = _validate(
+                _fetch_bars_api(
+                    symbol, timeframe, min(new_cov_start, cached.index[0]),
+                    refresh_end, adjustment, feed,
+                ),
+                symbol,
+            )
+            api_calls += 1
+            if listing_start is not None and not merged.empty:
+                merged = merged.loc[merged.index >= listing_start]
+            expected = cached.index.union(new_data.index)
+            if not expected.isin(merged.index).all():
+                raise DataValidationError(
+                    f"{symbol}: adjusted history refresh omitted previously observed bars"
+                )
+            confirmed = merged.loc[revised, "close"].div(new_data.loc[revised, "close"])
+            if confirmed.sub(1).abs().gt(_PRICE_REBASE_RATIO_TOLERANCE).any():
+                raise DataValidationError(
+                    f"{symbol}: adjusted history refresh disagrees with the revised overlap"
+                )
+            new_cov_end = refresh_end
+            fetched_frames.append(merged)
+        else:
+            merged = pd.concat([cached, new_data]) if not cached.empty else new_data
         # Deduplicate at cache-merge seam before validation — the overlap
         # is an expected artifact of appending fresh API bars to the cache.
         if merged.index.has_duplicates:
@@ -1073,6 +1208,24 @@ def fetch_symbol(
     rows_from_cache = max(rows_from_cache, 0)
 
     return window, FetchStats(symbol, rows_from_cache, rows_from_api, api_calls)
+
+
+def _rebased_daily_sessions(
+    cached: pd.DataFrame, fresh: pd.DataFrame, today: date,
+) -> pd.DatetimeIndex:
+    """Identify completed bars whose OHLC prices moved by a common factor."""
+    overlap = cached.index.intersection(fresh.index)
+    if overlap.empty:
+        return pd.DatetimeIndex([])
+    overlap = overlap[overlap.date < today]
+    prices = OHLCV_COLS[:4]
+    ratios = fresh.loc[overlap, prices].div(cached.loc[overlap, prices])
+    factor = ratios["close"]
+    moved = factor.sub(1).abs() >= _PRICE_REBASE_MIN_CHANGE
+    consistent = ratios.div(factor, axis="index").sub(1).abs().le(
+        _PRICE_REBASE_RATIO_TOLERANCE
+    ).all(axis="columns")
+    return overlap[moved & consistent]
 
 
 def fetch_symbols(

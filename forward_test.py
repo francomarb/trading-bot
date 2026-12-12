@@ -41,6 +41,8 @@ from collections import defaultdict
 from loguru import logger
 
 from config import settings
+from data import fetcher
+from data.cache_identity import CacheIdentityMonitor
 from engine.trader import EngineConfig, TradingEngine
 from execution.broker import AlpacaBroker
 from execution.stream import StreamManager
@@ -573,6 +575,18 @@ def main() -> None:
         dispatcher=alerts,
     )
 
+    def _historical_symbols() -> set[str]:
+        """Include both execution symbols and the assets supplying their signals."""
+        symbols = set()
+        for slot in slots:
+            active = slot.active_symbols()
+            symbols.update(active)
+            symbols.update(slot.signal_symbol_for(symbol) for symbol in active)
+        return symbols
+
+    identity_monitor = CacheIdentityMonitor(
+        fetcher.CACHE_DIR, broker.active_equity_asset_ids, _historical_symbols,
+    )
     post_cycle_hooks = [daily_pnl_scheduler, health_scheduler]
     preopen_scheduler = _build_preopen_observation_scheduler()
     if preopen_scheduler is not None:
@@ -583,7 +597,10 @@ def main() -> None:
 
     try:
         engine.start(
-            post_safety_startup_hook=_refresh_sector_context,
+            post_safety_startup_hook=CompositePostCycleHook(
+                identity_monitor, _refresh_sector_context,
+            ),
+            pre_cycle_hook=identity_monitor,
             post_cycle_hook=post_cycle_hook,
         )
     finally:

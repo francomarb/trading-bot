@@ -57,6 +57,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from config import settings
+from data.fetcher import read_cached_parquet
 from indicators.technicals import add_atr, add_sma
 from scripts.donchian_trail_compare import classify_spy_regime
 from strategies.health.stats import bootstrap_mean_ci
@@ -646,10 +647,9 @@ def selection_vs_chance(
 
 
 def _load_cached_bars(symbol: str, feed: str) -> pd.DataFrame | None:
-    path = Path("data/historical") / feed / f"{symbol}_1Day_all.parquet"
-    if not path.exists():
-        return None
-    return pd.read_parquet(path)
+    """Load the exact cached history without querying market data."""
+    root = Path("data/historical")
+    return read_cached_parquet(root / feed / f"{symbol}_1Day_all.parquet", root, symbol)
 
 
 def cache_manifest_hash(

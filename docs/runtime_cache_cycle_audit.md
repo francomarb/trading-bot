@@ -208,6 +208,66 @@ availability belongs to the deferred VPS/systemd work, not to this local audit.
 
 ## 3. Runtime data-path inventory
 
+For cached daily bars with `adjustment="all"` or `"split"`, the normal tail
+request overlaps the previous seven calendar days. The fetcher compares the
+OHLC prices for each completed session present in both responses. A common
+price-factor revision triggers a full refetch of the existing cache and
+requested window on the same feed and adjustment. The refetch must include
+all previously observed timestamps and agree with the revised overlap before
+publication. A failed refetch leaves the prior cache available for retry and
+raises to the caller for the affected request. Cache readers and writers for
+these daily keys share a per-file lock across the dashboard and engine.
+The check relies on Alpaca publishing a price adjustment of at least 1%
+while a completed pre-action session is still in the overlap. On December 11,
+2026, an isolated copy of the SOXX cache through November 2 triggered the
+rebuild against Alpaca SIP and matched all 2,751 completed bars in the
+independently refreshed cache.
+
+For confirmed ticker reuse, `HISTORICAL_TICKER_LISTING_STARTS` records the
+known first trading sessions for SN, SNOW, and SPCX. New reviews record
+verified dates in per-symbol metadata under `data/historical/identity/`.
+The existing feed, timeframe, and adjustment paths stay the same.
+
+The paper bot takes a bulk snapshot of active US equity asset IDs after the
+startup safety checks, hourly thereafter, and before evaluating a cycle with
+a new watchlist symbol. The first snapshot records a baseline for current
+assets, including those that have cached bars. It cannot establish the original identity of
+bars written before that snapshot. A ticker absent from the catalog does not
+by itself indicate reassignment. Catalog failures are logged and leave
+previously recorded reviews in place.
+
+A changed ID preserves the old files and blocks historical reads for the
+ticker, including uncached provider requests, pending review. Normal
+broker-side reconciliation and protection remain independent of this
+historical-data gate. Alpaca also changes asset IDs in some reorganizations,
+so check an exchange or issuer notice before accepting a listing date.
+
+```bash
+./venv/bin/python -m scripts.cache_identity pending
+./venv/bin/python -m scripts.cache_identity scan
+./venv/bin/python -m scripts.cache_identity resolve SYMBOL \
+  --previous-asset-id OLD_UUID --asset-id NEW_UUID \
+  --same-security --evidence "Exchange notice confirming continuity"
+./venv/bin/python -m scripts.cache_identity resolve SYMBOL \
+  --previous-asset-id OLD_UUID --asset-id NEW_UUID \
+  --listing-date YYYY-MM-DD --evidence "Exchange notice confirming reuse"
+```
+
+Resolution rechecks the current Alpaca asset ID. A verified continuation
+retains the existing bars. Confirmed reuse moves only the affected ticker's
+bars and coverage files into `data/historical/quarantine/` and records the
+listing date. If archival is interrupted, repeat the same reuse resolution
+to finish it. The next ordinary request rebuilds the requested bar variant
+from the verified date onward. The date bounds cache and API reads because
+Alpaca can return rows before a new issuer's first session, as observed for
+SharkNinja. Requests entirely before the listing return empty without an
+API request.
+
+The initial paper catalog scan reported no pending reviews. A temporary
+copy of the old SN cache exercised the pending gate, confirmed reuse
+against the real Alpaca asset endpoint, and rebuilt from July 31, 2023 with
+fresh SIP bars.
+
 | Path | Source of truth and key | Current freshness / retry contract | Durability and failure posture | Assessment |
 |---|---|---|---|---|
 | Broker snapshot, orders, positions | Alpaca trading API; broker identifiers | Startup and every cycle; broker client semantics | Broker is authoritative; failures skip decisions | Safety bootstrap now completes before optional sector metadata and heat work |

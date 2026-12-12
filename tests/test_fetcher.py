@@ -828,6 +828,127 @@ class TestCoverageRecordsTheResponse:
         assert covered_start.date() == date(2026, 7, 1)
 
 
+class TestTickerListingBoundary:
+    """Keep an earlier issuer's data out of cached and uncached responses."""
+
+    @pytest.mark.parametrize("symbol", ["SN", "SNOW", "SPCX"])
+    @pytest.mark.parametrize("use_cache", [True, False])
+    def test_fetch_cannot_return_prelisting_rows(
+        self, tmp_cache_dir, monkeypatch, make_ohlcv, symbol, use_cache,
+    ) -> None:
+        """Clamp the API range and filter stale disk or upstream rows."""
+        listing = fetcher.settings.HISTORICAL_TICKER_LISTING_STARTS[symbol]
+        earlier = listing - timedelta(days=2)
+        later = listing + timedelta(days=4)
+        bars = make_ohlcv(earlier, 5).rename_axis("timestamp")
+        _write_cache(bars, symbol, "1Day", "all", earlier, bars.index[-1], "sip")
+        assert _read_cache(symbol, "1Day", "all", "sip").index.min() == listing
+
+        client = MagicMock()
+        client.get_stock_bars.return_value.df = pd.concat(
+            {symbol: bars}, names=["symbol", "timestamp"],
+        )
+        monkeypatch.setattr(fetcher, "_get_client", lambda: client)
+
+        empty, stats = fetcher.fetch_symbol(
+            symbol, earlier, listing, feed="sip", use_cache=use_cache,
+        )
+        assert empty.empty and stats.api_calls == 0
+        client.get_stock_bars.assert_not_called()
+
+        valid, _ = fetcher.fetch_symbol(
+            symbol, earlier, later, feed="sip", use_cache=use_cache,
+        )
+        pd.testing.assert_frame_equal(valid, bars.loc[listing:], check_freq=False)
+        sent_request = client.get_stock_bars.call_args.args[0]
+        assert sent_request.start.replace(tzinfo=timezone.utc) >= listing
+        if use_cache:
+            persisted = pd.read_parquet(fetcher._cache_path(symbol, "1Day", "all", "sip"))
+            assert persisted.index.min() == listing
+
+
+class TestAdjustedDailyCache:
+    """Exercise split revisions through the public cache reader."""
+
+    def test_overlap_ignores_ordinary_corrections_and_open_session(self) -> None:
+        """An ordinary print correction or a changing daily candle is not a rebase."""
+        index = pd.date_range("2025-02-03", periods=2, tz="UTC")
+        cached = pd.DataFrame(
+            {"open": 100., "high": 101., "low": 99., "close": 100., "volume": 1000.},
+            index=index,
+        )
+        recent = cached.copy()
+        recent.iloc[0, recent.columns.get_loc("high")] = 105.
+        recent.iloc[1, :4] /= 3
+        assert fetcher._rebased_daily_sessions(cached, recent, index[-1].date()).empty
+
+    @pytest.mark.parametrize(
+        ("adjustment", "factor", "refresh_result"),
+        [
+            ("all", 1 / 3, "complete"),
+            ("split", 4, "complete"),
+            ("all", 1 / 3, "missing"),
+            ("all", 1 / 3, "inconsistent"),
+            ("all", 1, "unchanged"),
+            ("raw", 1 / 3, "unchanged"),
+        ],
+    )
+    def test_daily_split_overlap_refresh(
+        self, tmp_cache_dir, monkeypatch, adjustment, factor, refresh_result,
+    ) -> None:
+        """Rebuild from Alpaca or reject the affected request before publication."""
+        timestamps = pd.bdate_range("2025-02-03", periods=12, tz="UTC")
+        bars = pd.DataFrame(
+            {"open": 300., "high": 303., "low": 297., "close": 300., "volume": 1200.},
+            index=timestamps,
+        )
+        cached = bars.iloc[:-1].copy()
+        fetcher._write_cache(
+            cached, "SOXX", "1Day", adjustment,
+            timestamps[0], timestamps[-2], "sip",
+        )
+        adjusted = bars.copy()
+        adjusted.iloc[:-1, :4] *= factor
+        adjusted.iloc[:-1, 4] /= factor
+        adjusted.iloc[-1, :4] *= factor
+        calls = []
+
+        def fake_api(symbol, timeframe, start, end, adjustment, feed):
+            """Return revised overlap and optionally fail the full refresh."""
+            calls.append((start, end))
+            if len(calls) == 2 and refresh_result == "inconsistent":
+                return bars
+            if len(calls) == 2 and refresh_result == "missing":
+                return adjusted.iloc[1:]
+            return adjusted.loc[start:end]
+
+        monkeypatch.setattr(fetcher, "_fetch_bars_api", fake_api)
+
+        def fetch_recent_window():
+            """Request only the newest session through the normal interface."""
+            return fetcher.fetch_symbol(
+                "SOXX", start=timestamps[-1], end=timestamps[-1] + timedelta(hours=1),
+                adjustment=adjustment, feed="sip",
+            )
+
+        if refresh_result in {"missing", "inconsistent"}:
+            with pytest.raises(DataValidationError, match="adjusted history refresh"):
+                fetch_recent_window()
+        else:
+            window, stats = fetch_recent_window()
+            assert window.index.tolist() == [timestamps[-1]]
+            assert stats.api_calls == (2 if refresh_result == "complete" else 1)
+
+        published = fetcher._read_cache("SOXX", "1Day", adjustment, "sip")
+        expected = adjusted if refresh_result == "complete" else cached
+        if refresh_result == "unchanged":
+            expected = pd.concat([cached, adjusted.iloc[-1:]])
+        pd.testing.assert_frame_equal(published, expected, check_freq=False)
+        if refresh_result != "unchanged":
+            assert calls[0][0] > timestamps[0]
+            assert calls[1][0] == timestamps[0]
+
+
 class TestUseCacheFalseIsNonDestructive:
     """PLAN 11.52(b) — `use_cache=False` means bypass, not discard.
 

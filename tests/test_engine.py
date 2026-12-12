@@ -2195,6 +2195,22 @@ class TestStartStop:
         assert engine._cycle_count == 1
         assert broker.sync_with_broker.call_count == 2
 
+    def test_pre_cycle_hook_runs_before_evaluation_even_if_it_fails(
+        self, engine_factory, monkeypatch,
+    ) -> None:
+        """An unavailable metadata provider must leave the cycle able to run."""
+        engine, _ = engine_factory()
+        events = []
+
+        def check_identity() -> None:
+            """Record the metadata attempt and simulate a temporary outage."""
+            events.append("identity")
+            raise RuntimeError("asset catalog unavailable")
+
+        monkeypatch.setattr(engine, "_run_one_cycle", lambda: events.append("cycle"))
+        engine.start(max_cycles=1, pre_cycle_hook=check_identity)
+        assert events == ["identity", "cycle"]
+
 
 # ── shutdown ─────────────────────────────────────────────────────────────────
 

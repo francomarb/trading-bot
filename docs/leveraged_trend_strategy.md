@@ -25,6 +25,9 @@ when used to govern SOXL.
 ## Baseline Contract
 
 - Data: Alpaca delayed SIP daily bars with `adjustment="all"`.
+- The dashboard and paper engine read the same adjusted daily cache. The
+  [shared fetcher refreshes revised history](runtime_cache_cycle_audit.md#3-runtime-data-path-inventory)
+  when a split changes previously cached bars.
 - Indicator: SMA of the signal asset's adjusted daily close; default 200 sessions.
 - Historical replay starts OUT (cash). The first entry transition requires the
   full confirmation run; the first evaluable bar alone never creates a signal.

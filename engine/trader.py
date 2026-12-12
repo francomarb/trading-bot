@@ -1112,6 +1112,7 @@ class TradingEngine:
         *,
         max_cycles: int | None = None,
         post_safety_startup_hook: "Callable[[], None] | None" = None,
+        pre_cycle_hook: "Callable[[], None] | None" = None,
         post_cycle_hook: "Callable[[], None] | None" = None,
     ) -> None:
         """
@@ -1124,6 +1125,7 @@ class TradingEngine:
         and protective stops have been reconciled. It must not be used for
         safety-critical recovery.
 
+        `pre_cycle_hook` is a best-effort callback before strategy evaluation.
         `post_cycle_hook` (PLAN 11.10g) is an optional callable invoked
         after each completed cycle. The engine doesn't know what the
         callback does — it's the integration point for forward_test.py's
@@ -1299,6 +1301,11 @@ class TradingEngine:
 
         try:
             while self._running:
+                if pre_cycle_hook is not None:
+                    try:
+                        pre_cycle_hook()
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(f"pre_cycle_hook failed (trading continues): {exc}")
                 self._cycle_count += 1
                 self._run_one_cycle()
                 # Thread-affine operator handlers touch the engine's

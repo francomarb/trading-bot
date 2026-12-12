@@ -1,4 +1,6 @@
 import os
+from datetime import datetime, timezone
+
 from dotenv import load_dotenv
 
 load_dotenv("config/.env")
@@ -28,6 +30,15 @@ ALPACA_PAPER: bool = not LIVE_TRADING
 # uses BACKTEST_DATA_FEED, leveraged_trend uses completed delayed-SIP daily bars,
 # and option quotes use Alpaca's OPRA option-data path.
 ALPACA_DATA_FEED: str = os.getenv("ALPACA_DATA_FEED", "iex").lower()
+
+# First US trading session for the current issuer, verified after a ticker
+# reuse incident. Use UTC midnight so the first session's daily bar is kept.
+HISTORICAL_TICKER_LISTING_STARTS: dict[str, datetime] = {
+    "SN": datetime(2023, 7, 31, tzinfo=timezone.utc),
+    "SNOW": datetime(2020, 9, 16, tzinfo=timezone.utc),
+    "SPCX": datetime(2026, 6, 12, tzinfo=timezone.utc),
+}
+HISTORICAL_IDENTITY_CHECK_SECONDS: int = 3600
 
 # Offline / backtest data feed. Basic Alpaca accounts can query SIP
 # historical data with a 15-minute delay at no extra cost — perfect for
