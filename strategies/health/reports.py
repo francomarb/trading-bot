@@ -263,6 +263,7 @@ class AssessmentBundle:
     edge: EdgeReport
     health: HealthReport
     recommendation: Recommendation
+    benchmark_coverage: tuple[int, int] | None = None
 
 
 # ── JSON serialization ─────────────────────────────────────────────────

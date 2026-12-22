@@ -9,26 +9,22 @@ returned +25% is destroying value despite positive raw P&L.
 Per-strategy benchmark mapping:
   - SMA crossover         → equal-weight BH of SMA_WATCHLIST
   - RSI reversion         → equal-weight BH of RSI_WATCHLIST
-  - Donchian breakout     → equal-weight BH of ai_bigtech 32-name universe
+  - Donchian breakout     → equal-weight BH of the configured watchlist
   - SPY options reversion → delta-equivalent SPY shares (callers compute
                             from the strategy's delta exposure history;
                             this module provides the SPY BH primitive)
   - Credit spreads        → underlying-BH (SPY/QQQ) — v1 placeholder; the
                             short-vol replicator (SVXY) is follow-up §F11
 
-The fetcher's Parquet cache (data/fetcher.py) handles repeat calls
-cheaply — first run is ~30s for 50 symbols × 1 year of dailies;
-subsequent calls are near-zero. Daily bars don't change retroactively
-so the cache stays warm.
-
-This module is pure: no Alpaca calls beyond what `fetch_symbol` already
-does, no state, no side effects. Returns are floats; callers compose
-them into EdgeReport.
+Benchmark bars are fetched through the historical cache. A basket
+measurement carries both its optional return and constituent coverage.
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime
+from math import isfinite
 from typing import Iterable
 
 import pandas as pd
@@ -37,22 +33,38 @@ from loguru import logger
 from data.fetcher import fetch_symbol
 
 
-def buy_and_hold_return(df: pd.DataFrame) -> float:
+@dataclass(frozen=True)
+class BenchmarkResult:
+    """A benchmark measurement and its constituent coverage."""
+
+    value: float | None
+    usable_symbols: int
+    expected_symbols: int
+
+
+def buy_and_hold_return(df: pd.DataFrame | None) -> float | None:
     """Total return of buy-on-first-bar / hold-to-last-bar.
 
     Uses first bar's open and last bar's close — mirrors the convention
     in `scripts/backtest_bollinger_squeeze.py:buy_and_hold_return` so
     backtest reports and health reports use the same definition.
 
-    Returns 0.0 on insufficient data or invalid first price.
+    Returns None when there are too few bars or either endpoint is invalid.
     """
     if df is None or len(df) < 2:
-        return 0.0
-    first_open = float(df["open"].iloc[0])
-    last_close = float(df["close"].iloc[-1])
-    if first_open <= 0:
-        return 0.0
-    return last_close / first_open - 1.0
+        return None
+    try:
+        first_open = float(df["open"].iloc[0])
+        last_close = float(df["close"].iloc[-1])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not (
+        isfinite(first_open) and first_open > 0
+        and isfinite(last_close) and last_close > 0
+    ):
+        return None
+    value = last_close / first_open - 1.0
+    return value if isfinite(value) else None
 
 
 def equal_weight_bh_return(
@@ -61,24 +73,16 @@ def equal_weight_bh_return(
     end: datetime,
     *,
     timeframe: str = "1Day",
-) -> float:
+) -> BenchmarkResult:
     """Equal-weight average of buy-and-hold returns over `[start, end]`.
 
-    Each symbol contributes one BH return; the result is the simple mean
-    across all symbols that returned usable bars. Symbols with fetch
-    failures or insufficient bars are skipped with a WARN log — fail-open
-    so a single illiquid name doesn't poison the benchmark.
-
-    Returns 0.0 when no symbols return usable data (defensive default;
-    EdgeAssessor treats a 0.0 benchmark as "no comparison available"
-    rather than "strategy beat the benchmark").
+    Measure the configured basket only when every constituent has usable
+    bars. Return coverage even when the comparison is unavailable.
 
     Cost: O(N_symbols) calls to `fetch_symbol`, which is cache-backed —
     typical weekly/monthly recompute is sub-second after warm-up.
     """
     sym_list = [s for s in symbols if s]
-    if not sym_list:
-        return 0.0
     # Strategy-health benchmark is research/analytics — it compares to
     # envelopes built by scripts/build_envelopes.py which uses
     # BACKTEST_DATA_FEED. Use the same feed here so the comparison is
@@ -94,14 +98,16 @@ def equal_weight_bh_return(
                 f"benchmark fetch failed for {sym} [{start.date()}..{end.date()}]: {exc}"
             )
             continue
-        if df is None or df.empty:
-            logger.warning(f"benchmark: no bars for {sym}")
-            continue
         ret = buy_and_hold_return(df)
+        if ret is None:
+            logger.warning(f"benchmark: insufficient or invalid bars for {sym}")
+            continue
         returns.append(ret)
-    if not returns:
-        return 0.0
-    return sum(returns) / len(returns)
+    usable, expected = len(returns), len(sym_list)
+    value = None
+    if usable and usable == expected:
+        value = sum(ret / usable for ret in returns)
+    return BenchmarkResult(value, usable, expected)
 
 
 # ── Per-strategy benchmark resolvers (design §5.3 table) ──────────────

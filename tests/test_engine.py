@@ -4958,7 +4958,8 @@ class TestExternalCloseDetection:
         """Broker-history stop recovery should apply the options contract multiplier when needed."""
         from risk.allocator import SleeveAllocator
 
-        engine, _, _ = _engine_with_confirm(patch_fetch, tmp_path, confirm=1)
+        engine, _, tl = _engine_with_confirm(patch_fetch, tmp_path, confirm=1)
+        _write_buy(tl, "SPY260620C00730000", "spy_options_reversion")
         engine._entry_prices["SPY260620C00730000"] = 10.0
         allocator = MagicMock(spec=SleeveAllocator)
         engine._allocator = allocator
@@ -4987,7 +4988,7 @@ class TestExternalCloseDetection:
 
         allocator.record_realized_pnl.assert_called_once_with(
             "spy_options_reversion",
-            1000.0,
+            (15.0 - 100.5) * 2.0 * 100,
             position_uid=None,
             is_full_close=True,
         )
@@ -8729,7 +8730,7 @@ class TestSubstrateStopFillSeamEndToEnd:
     STOP_FILL = 305.02
     QTY = 13.0
 
-    def _setup(self, tmp_path):
+    def _setup(self, tmp_path, *, entry_filled=True):
         from engine.lifecycle import PositionLifecycleStore, new_position_uid
         from engine.lifecycle_orders import (
             OrderEvent,
@@ -8758,10 +8759,13 @@ class TestSubstrateStopFillSeamEndToEnd:
             client_order_id="cli-entry", order_type="stop_limit",
             order_class="oto", time_in_force="day", side="buy",
             intended_qty=self.QTY, intended_stop_price=self.STOP,
+            intended_trigger_price=336.93, intended_limit_price=340.0,
         )
         orders_store.attach_broker_order_id(
             client_order_id="cli-entry", order_id="broker-entry",
         )
+        if not entry_filled:
+            return tl, conn, pos_store, orders_store, uid, OrderEvent, apply_order_event
         apply_order_event(
             conn,
             OrderEvent(
@@ -8838,7 +8842,8 @@ class TestSubstrateStopFillSeamEndToEnd:
         engine._positions["AAPL"] = SimpleNamespace(
             symbol="AAPL", strategy_name="donchian_breakout", qty=self.QTY,
         )
-        engine._entry_prices["AAPL"] = self.ENTRY_FILL
+        engine._entry_prices["AAPL"] = self.ENTRY_FILL - 1.0
+        engine._allocator = MagicMock()
 
         event = OrderEvent(
             order_id="broker-stop", status="filled", filled_qty=self.QTY,
@@ -8873,6 +8878,10 @@ class TestSubstrateStopFillSeamEndToEnd:
         # P&L and R against the broker entry basis.
         expected_pnl = (self.STOP_FILL - self.ENTRY_FILL) * self.QTY
         assert row["realized_pnl"] == pytest.approx(expected_pnl)
+        engine._allocator.record_realized_pnl.assert_called_once_with(
+            "donchian_breakout", pytest.approx(expected_pnl),
+            position_uid=uid, is_full_close=True,
+        )
         assert row["r_multiple"] == pytest.approx(
             expected_pnl / expected_risk, rel=1e-6
         )
@@ -8880,6 +8889,75 @@ class TestSubstrateStopFillSeamEndToEnd:
         # Stop-gap erosion is tagged as such, and stays out of the
         # execution-quality family (PR #84).
         assert row["slippage_benchmark_kind"] == "active_stop_price"
+
+    def test_equity_entry_refreshes_basis_after_recovered_partial_fill(self, tmp_path):
+        tl, conn, pos_store, orders_store, uid, OrderEvent, apply_order_event = (
+            self._setup(tmp_path, entry_filled=False)
+        )
+        engine = self._engine(tl, pos_store, orders_store)
+        engine._ensure_recovered_protective_stop = MagicMock()
+        engine.alerts = MagicMock()
+
+        for status, qty, average, timestamp in (
+            ("partially_filled", 1.0, 336.0, self.ENTRY_TS),
+            ("partially_filled", 4.0, 338.0, "2026-07-28T17:08:00+00:00"),
+            ("filled", self.QTY, self.ENTRY_FILL, "2026-07-28T17:09:00+00:00"),
+        ):
+            event = OrderEvent(
+                order_id="broker-entry", status=status, filled_qty=qty,
+                avg_fill_price=average, broker_updated_at=timestamp,
+            )
+            assert apply_order_event(conn, event).applied
+            engine._maybe_dispatch_substrate_entry_fill(
+                event=event, snapshot=_snapshot(
+                    positions={"AAPL": Position("AAPL", qty, average, average)},
+                ),
+            )
+            assert engine._entry_prices["AAPL"] == pytest.approx(average)
+
+        assert pos_store.get_by_position_uid(uid).avg_entry_price == pytest.approx(self.ENTRY_FILL)
+        engine.alerts.trade_executed.assert_called_once()
+        engine._ensure_recovered_protective_stop.assert_called_once()
+
+    def test_duplicate_stop_with_residual_books_once_even_after_restore(self, tmp_path):
+        tl, conn, pos_store, orders_store, uid, OrderEvent, apply_order_event = (
+            self._setup(tmp_path)
+        )
+        engine = self._engine(tl, pos_store, orders_store)
+        engine._allocator = MagicMock()
+        engine._allocator.strategies.return_value = ["donchian_breakout"]
+        engine.alerts = MagicMock()
+        engine._register_single_leg(strategy_name="donchian_breakout", symbol="AAPL")
+        snapshot = _snapshot(
+            positions={"AAPL": Position("AAPL", 0.5, self.ENTRY_FILL, self.STOP_FILL)},
+        )
+        event = OrderEvent(
+            order_id="broker-stop", status="filled", filled_qty=self.QTY,
+            avg_fill_price=self.STOP_FILL,
+            broker_updated_at="2026-07-31T13:32:27+00:00",
+        )
+        assert apply_order_event(conn, event).applied
+
+        engine._maybe_dispatch_substrate_stop_fill(event=event, snapshot=snapshot)
+        assert engine._has_position("AAPL")
+        engine._maybe_dispatch_substrate_stop_fill(event=event, snapshot=snapshot)
+        expected_pnl = (self.STOP_FILL - self.ENTRY_FILL) * self.QTY
+        engine._allocator.record_realized_pnl.assert_called_once_with(
+            "donchian_breakout", pytest.approx(expected_pnl),
+            position_uid=uid, is_full_close=False,
+        )
+        engine.alerts.trade_executed.assert_called_once()
+
+        restored = self._engine(tl, pos_store, orders_store)
+        restored._allocator = MagicMock()
+        restored._allocator.strategies.return_value = ["donchian_breakout"]
+        restored._register_single_leg(strategy_name="donchian_breakout", symbol="AAPL")
+        restored._restore_allocator_pnl_from_db()
+        [summary], _ = restored._allocator.restore_pnl_summary.call_args
+        assert summary["donchian_breakout"]["realized_pnl"] == pytest.approx(expected_pnl)
+        restored._maybe_dispatch_substrate_stop_fill(event=event, snapshot=snapshot)
+        restored._allocator.record_realized_pnl.assert_not_called()
+        assert len([r for r in tl.read_all() if r["order_id"] == "broker-stop"]) == 1
 
     def test_option_stop_fill_applies_the_100x_contract_multiplier(
         self, tmp_path,
@@ -8915,6 +8993,19 @@ class TestSubstrateStopFillSeamEndToEnd:
             entry_qty=qty,
         )
         orders_store.insert_pending(
+            position_uid=occ_uid, role="entry_primary",
+            client_order_id="cid-occ-entry", order_type="market",
+            order_class="simple", time_in_force="day", side="buy",
+            intended_qty=qty,
+        )
+        orders_store.attach_broker_order_id(
+            client_order_id="cid-occ-entry", order_id="occ-broker-entry",
+        )
+        assert apply_order_event(conn, OrderEvent(
+            order_id="occ-broker-entry", status="filled", filled_qty=qty,
+            avg_fill_price=entry_px, broker_updated_at=self.ENTRY_TS,
+        )).applied
+        orders_store.insert_pending(
             position_uid=occ_uid, role="protective_stop",
             client_order_id="cid-occ-stop", order_type="stop",
             order_class="simple", time_in_force="gtc", side="sell",
@@ -8936,7 +9027,6 @@ class TestSubstrateStopFillSeamEndToEnd:
         engine._entry_prices[occ] = entry_px
 
         captured: dict = {}
-        real_record = engine._record_realized_pnl
 
         def _capture(owner_key, owner, price, qty_, **kw):
             captured.update(kw)
@@ -8957,14 +9047,8 @@ class TestSubstrateStopFillSeamEndToEnd:
 
         row = next(r for r in tl.read_all() if r["order_id"] == "occ-broker-stop")
         assert row["symbol"] == occ, "the trade row keeps the OCC symbol"
-        # The multiplier is applied in _record_realized_pnl, which is
-        # captured above. Asserting the recorded P&L on the row instead
-        # would need a full OCC entry fixture for log_stop_fill to derive
-        # a basis from — more fixture than the property is worth.
-        assert captured.get("multiplier") == 100, (
-            f"option stop fill booked at multiplier "
-            f"{captured.get('multiplier')} — option P&L understated 100x"
-        )
+        assert row["realized_pnl"] == pytest.approx((stop_px - entry_px) * qty * 100)
+        assert captured["realized_pnl_override"] == row["realized_pnl"]
         assert captured.get("owner_key") == occ, (
             "option accounting must stay scoped to the exact OCC contract"
         )

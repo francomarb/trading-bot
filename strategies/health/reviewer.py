@@ -37,6 +37,7 @@ from config import settings
 from reporting.alerts import AlertDispatcher
 from strategies.health.assessor import HealthAssessor, HealthInputs, load_engine_state
 from strategies.health.benchmarks import (
+    BenchmarkResult,
     benchmark_symbols_for,
     equal_weight_bh_return,
 )
@@ -201,6 +202,7 @@ def assess_strategy(
     persistence_state: PersistenceState,
     engine_state: dict,
     benchmark_return: float | None = None,
+    benchmark_coverage: tuple[int, int] | None = None,
 ) -> tuple[AssessmentBundle, PersistenceState]:
     """Run both assessors for one strategy and bundle with recommendation.
 
@@ -244,6 +246,7 @@ def assess_strategy(
         edge=edge_report,
         health=health_report,
         recommendation=recommend(edge_report, health_report),
+        benchmark_coverage=benchmark_coverage,
     )
     return bundle, new_state
 
@@ -590,6 +593,12 @@ def _strategy_detail_section(bundle: AssessmentBundle) -> list[str]:
         lines.append(
             f"| Benchmark return | {edge.benchmark_return:+.1%} (measured) |"
         )
+    else:
+        coverage = ""
+        if bundle.benchmark_coverage is not None:
+            usable, expected = bundle.benchmark_coverage
+            coverage = f" ({usable}/{expected} symbols with usable data)"
+        lines.append(f"| Benchmark return | Unavailable{coverage} |")
     if edge.strategy_return is not None:
         lines.append(
             f"| Strategy return | {edge.strategy_return:+.1%} "
@@ -717,13 +726,13 @@ def assess_all_strategies(
     )
 
     # Benchmark cache: benchmark_key (tuple of symbols) → return.
-    benchmark_cache: dict[tuple, float | None] = {}
+    benchmark_cache: dict[tuple[str, ...], BenchmarkResult] = {}
 
     bundles: list[AssessmentBundle] = []
     for strategy_name in strategy_list:
         # Resolve benchmark and cache by symbol-tuple — strategies
         # sharing a watchlist share the cache hit.
-        benchmark_return: float | None = None
+        benchmark: BenchmarkResult | None = None
         try:
             symbols = benchmark_symbols_for(strategy_name)
         except Exception as exc:  # noqa: BLE001
@@ -750,8 +759,8 @@ def assess_all_strategies(
                     logger.warning(
                         f"{strategy_name}: benchmark fetch failed — {exc}"
                     )
-                    benchmark_cache[cache_key] = None
-            benchmark_return = benchmark_cache[cache_key]
+                    benchmark_cache[cache_key] = BenchmarkResult(None, 0, len(symbols))
+            benchmark = benchmark_cache[cache_key]
 
         # `use_persistence=False` is observational mode: the assessment
         # neither reads nor advances the silent-killer counter. Feeding it
@@ -772,7 +781,11 @@ def assess_all_strategies(
             conn=conn,
             persistence_state=prev_state,
             engine_state=engine_state,
-            benchmark_return=benchmark_return,
+            benchmark_return=benchmark.value if benchmark is not None else None,
+            benchmark_coverage=(
+                (benchmark.usable_symbols, benchmark.expected_symbols)
+                if benchmark is not None else None
+            ),
         )
         bundles.append(bundle)
         if use_persistence:

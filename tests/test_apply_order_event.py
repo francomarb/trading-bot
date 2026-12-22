@@ -2755,9 +2755,11 @@ class TestSubstrateStopFillDispatchSemantics:
             order_id="alpaca-fro-stop",
         )
         engine = MagicMock(spec=TradingEngine)
+        engine._accounted_stop_orders = set()
         engine.lifecycle_orders_store = orders_store
         engine.lifecycle_store = pos_store
         engine.trade_logger = MagicMock()
+        engine.trade_logger.log_stop_fill.return_value = -42.5
         engine.alerts = MagicMock()
         engine._positions = {
             "FRO": Position(
@@ -2814,6 +2816,7 @@ class TestSubstrateStopFillDispatchSemantics:
             is_full_close=True,
             update_lifecycle=False,
             position_uid_override=uid,
+            realized_pnl_override=-42.5,
         )
         engine.alerts.trade_executed.assert_called_once_with(
             symbol="FRO",
@@ -2931,6 +2934,7 @@ class TestSubstrateStopFillDispatchSemantics:
 
         trade_logger = TradeLogger(path=tmp_db_path)
         engine = MagicMock(spec=TradingEngine)
+        engine._accounted_stop_orders = set()
         engine.lifecycle_orders_store = orders_store
         engine.lifecycle_store = pos_store
         engine.trade_logger = trade_logger
@@ -3002,9 +3006,11 @@ class TestSubstrateStopFillDispatchSemantics:
             order_id="alpaca-goog-stop",
         )
         engine = MagicMock(spec=TradingEngine)
+        engine._accounted_stop_orders = set()
         engine.lifecycle_orders_store = orders_store
         engine.lifecycle_store = pos_store
         engine.trade_logger = MagicMock()
+        engine.trade_logger.log_stop_fill.return_value = -42.5
         engine.alerts = MagicMock()
         engine._positions = {
             "GOOG": Position(
@@ -3054,6 +3060,7 @@ class TestSubstrateStopFillDispatchSemantics:
             is_full_close=False,
             update_lifecycle=False,
             position_uid_override=uid,
+            realized_pnl_override=-42.5,
         )
         engine.alerts.trade_executed.assert_called_once_with(
             symbol="GOOG",
