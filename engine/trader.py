@@ -751,6 +751,8 @@ class TradingEngine:
         # durable position_uid returned by the lifecycle substrate; spreads
         # use their existing UUID ids. Broker symbols live on the legs.
         self._positions: dict[str, EnginePosition] = {}
+        # Stop orders already included in the allocator's realized P&L.
+        self._accounted_stop_orders: set[str] = set()
 
         # Credit-spread positions (11.29 PR 3b): position_id → the owning
         # CreditSpread strategy instance. Multiple credit_spread instances
@@ -4302,6 +4304,18 @@ class TradingEngine:
                                 f"order_id={event.order_id}"
                             )
 
+            # Keep the live equity basis in sync with the cumulative order
+            # without repeating the first fill's ownership, stop, or alert.
+            if (
+                not is_single_leg_option
+                and self._has_position(symbol)
+                and self._lookup_position_uid_for_owner(symbol)
+                == order_row.position_uid
+            ):
+                entry_price = _finite_or_none(order_row.avg_fill_price)
+                if entry_price is not None and entry_price > 0:
+                    self._entry_prices[symbol] = entry_price
+
             # ── Accounting completeness (runs on every event) ──
             # The substrate's apply_order_event UPSERT writes the
             # trade row with provenance fields (slippage_benchmark_
@@ -4543,6 +4557,8 @@ class TradingEngine:
             owner_key = raw_symbol
             if not self._has_position(raw_symbol):
                 return
+            if event.order_id in self._accounted_stop_orders:
+                return
 
             owner = pos_row.strategy
             price = float(event.avg_fill_price)
@@ -4559,7 +4575,7 @@ class TradingEngine:
             )
             has_residual = residual_qty > 1e-9 and not _occ_m
 
-            self.trade_logger.log_stop_fill(
+            durable_pnl = self.trade_logger.log_stop_fill(
                 symbol=raw_symbol,
                 strategy=owner,
                 qty=qty,
@@ -4592,16 +4608,21 @@ class TradingEngine:
                 price=price,
                 qty=qty,
             )
-            self._record_realized_pnl(
-                owner_key,
-                owner,
-                price,
-                qty,
-                multiplier=100 if _occ_m else 1,
-                is_full_close=not has_residual,
-                update_lifecycle=False,
-                position_uid_override=order_row.position_uid,
-            )
+            if durable_pnl is not None:
+                self._record_realized_pnl(
+                    owner_key,
+                    owner,
+                    price,
+                    qty,
+                    multiplier=100 if _occ_m else 1,
+                    is_full_close=not has_residual,
+                    update_lifecycle=False,
+                    position_uid_override=order_row.position_uid,
+                    realized_pnl_override=durable_pnl,
+                )
+                self._accounted_stop_orders.add(event.order_id)
+            else:
+                logger.warning(f"{raw_symbol}: stop fill has no durable realized P&L")
             msg = (
                 f"{raw_symbol}: protective stop filled via substrate — "
                 f"qty={qty} price={price} strategy={owner} "
@@ -9621,6 +9642,9 @@ class TradingEngine:
             )
             return False
 
+        if stop_fill.order_id in self._accounted_stop_orders:
+            return True
+
         # Slippage unification (Phase 1) — pass the recovered broker
         # order's actual stop_price so the slippage benchmark matches
         # the active stop that fired, not the original initial_stop_loss.
@@ -9646,7 +9670,7 @@ class TradingEngine:
                 f"log_stop_fill: position_uid lookup raised "
                 f"{type(exc).__name__}: {exc} — proceeding without"
             )
-        self.trade_logger.log_stop_fill(
+        durable_pnl = self.trade_logger.log_stop_fill(
             symbol=raw_symbol,
             strategy=owner,
             qty=qty,
@@ -9657,14 +9681,23 @@ class TradingEngine:
             timestamp_override=stop_fill.filled_at or stop_fill.submitted_at,
             position_uid=stop_fill_position_uid,
         )
-        pnl_multiplier = 100 if _OCC_PAT.match(raw_symbol) else 1
-        self._record_realized_pnl(
-            raw_symbol,
-            owner,
-            price,
-            qty,
-            multiplier=pnl_multiplier,
-        )
+        if durable_pnl is not None:
+            self._record_realized_pnl(
+                raw_symbol,
+                owner,
+                price,
+                qty,
+                multiplier=100 if _OCC_PAT.match(raw_symbol) else 1,
+                position_uid_override=stop_fill_position_uid,
+                realized_pnl_override=durable_pnl,
+            )
+            if stop_fill.order_id:
+                self._accounted_stop_orders.add(stop_fill.order_id)
+        else:
+            self._close_lifecycle_for_owner_key(
+                owner_key=raw_symbol, external=False,
+            )
+            logger.warning(f"{raw_symbol}: recovered stop fill has no durable realized P&L")
         logger.warning(
             f"{raw_symbol}: recovered missed protective stop fill from broker history "
             f"— qty={qty} price={price} order_id={stop_fill.order_id}"
@@ -14324,6 +14357,11 @@ class TradingEngine:
             self._allocator.strategies()
         )
         self._allocator.restore_pnl_summary(summary)
+        self._accounted_stop_orders.update(
+            order_id
+            for strategy_state in summary.values()
+            for order_id in strategy_state.get("stop_order_ids", ())
+        )
 
     def _restore_entry_prices_from_db(self, snapshot: BrokerSnapshot) -> None:
         """Restore actual fill bases for currently-open broker positions."""

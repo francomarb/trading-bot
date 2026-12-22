@@ -649,6 +649,12 @@ The `StaleOrDuplicateEvent` path is the normal "this event was already applied o
 
 ### 6.5 `trades` stays one row per ORDER — idempotent UPSERT via cumulative state
 
+Recovered equity entries refresh the runtime entry price from the cumulative
+order fill, while ownership, the initial protective-stop action, and the entry
+alert run once. For terminal protective and replacement stop fills, the sleeve
+allocator uses the committed trade row's realized P&L once per broker order.
+Startup restores those order IDs alongside realized P&L from the ledger.
+
 PR #59 review-4 (P1, "keep one persistence system") rejected an earlier draft that would have introduced per-execution rows on `trades`. That change would have created a parallel execution ledger, broken existing aggregate consumers, and required a backward-incompatible read migration. The correct shape preserves the current per-order semantics:
 
 - `trades` continues to hold **one row per order_id** (or per logical close event for spread legs, etc.).

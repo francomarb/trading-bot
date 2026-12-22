@@ -218,6 +218,11 @@ Three signals combine to produce the verdict, **all computed on R-expectancy (no
 
 ### 5.3 Edge vs benchmark
 
+Each configured constituent must have at least two daily bars and valid,
+positive endpoint prices. If any constituent is unavailable, report the
+usable and expected symbol counts and omit alpha and the below-benchmark
+comparison. A complete basket with a flat return is measured at 0.0%.
+
 | Strategy | Benchmark | Edge metric |
 |---|---|---|
 | SMA crossover | Equal-weight BH of `SMA_WATCHLIST` over same window | Alpha = strategy return − benchmark return on same capital |

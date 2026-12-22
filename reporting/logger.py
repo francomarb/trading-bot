@@ -1649,11 +1649,14 @@ class TradeLogger:
         "initial_risk_dollars",
 })
 
-    def log(self, record: TradeRecord) -> None:
+    def log(self, record: TradeRecord) -> float | None:
         """Write one trade record. Single-leg rows UPSERT on order_id
         (foundation §6.5 — cumulative state per order). Spread legs
         (position_type='spread') and rows with NULL order_id fall
         outside the partial UNIQUE index and append.
+
+        Return the committed realized P&L, including any value preserved by
+        the UPSERT.
 
         Aligned with apply_order_event's UPSERT semantics so the
         legacy log_entry / log_close / log_stop_fill paths and the
@@ -1781,18 +1784,19 @@ class TradeLogger:
                 else:
                     update_clauses.append(f"{col} = excluded.{col}")
             update_set = ", ".join(update_clauses)
-            conn.execute(
+            persisted_pnl, = conn.execute(
                 f"INSERT INTO trades ({columns}) VALUES ({placeholders}) "
                 f"ON CONFLICT(order_id) "
                 f"WHERE order_id IS NOT NULL AND position_type = 'single_leg' "
-                f"DO UPDATE SET {update_set}",
+                f"DO UPDATE SET {update_set} RETURNING realized_pnl",
                 list(d.values()),
-            )
+            ).fetchone()
         else:
             conn.execute(
                 f"INSERT INTO trades ({columns}) VALUES ({placeholders})",
                 list(d.values()),
             )
+            persisted_pnl = record.realized_pnl
         conn.commit()
         # Phase 2 slippage unification: log the signed bps from the new
         # taxonomy column (writer-clamped adverse value is available too,
@@ -1810,6 +1814,7 @@ class TradeLogger:
             f"@ ${record.avg_fill_price} [{record.strategy}] "
             f"slip_signed={signed}bps kind={kind} quality={quality}"
         )
+        return persisted_pnl
 
     def read_all(self) -> list[dict]:
         """Read all trade records from the database. For reporting, not hot path."""
@@ -2330,10 +2335,13 @@ class TradeLogger:
         order_id: str | None = None,
         timestamp_override: datetime | None = None,
         position_uid: str | None = None,
-    ) -> None:
+    ) -> float | None:
         """
         Write a confirmed stop-fill record when the WebSocket stream delivers
         an exact bracket stop execution (price and qty known).
+
+        Return the committed per-order realized P&L, or None if the
+        entry basis is unavailable.
 
         Distinct from log_external_close, which is the fallback for positions
         that disappear without a confirmed fill event.
@@ -2528,7 +2536,7 @@ class TradeLogger:
             ),
             stop_trigger_price=new_stop_trigger_price,
         )
-        self.log(record)
+        return self.log(record)
 
     def read_owner_for_symbol(self, symbol: str) -> str | None:
         """
@@ -2896,7 +2904,8 @@ class TradeLogger:
         one trade — there's no identifier to deduplicate against.
         ``seen_position_uids`` is the deduplication set returned as a
         sorted list so the allocator can restore the same dedup state
-        on restart.
+        on restart. ``stop_order_ids``, when present, identifies the
+        protective stop orders already included in the reconstructed P&L.
         """
         from engine.positions import spread_substrate_uid
 
@@ -2931,7 +2940,8 @@ class TradeLogger:
         # but they do NOT increment trade_count (that gate lives in
         # the loop body below).
         cursor = conn.execute(
-            "SELECT strategy, realized_pnl, position_uid, position_type, status "
+            "SELECT strategy, realized_pnl, position_uid, position_type, status, "
+            "order_id, reason "
             "FROM trades "
             "WHERE (side = 'sell' OR position_type = 'spread') "
             "AND status IN ('filled', 'partial') "
@@ -2955,6 +2965,10 @@ class TradeLogger:
             summary[strategy]["realized_pnl"] = running
             if running > summary[strategy]["hwm"]:
                 summary[strategy]["hwm"] = running
+            if row["reason"] == "stop_triggered" and row["order_id"]:
+                summary[strategy].setdefault("stop_order_ids", []).append(
+                    row["order_id"]
+                )
 
             # trade_count and seen_position_uids only update on FULL
             # closes. Partial-close rows update P&L (above) but do NOT

@@ -600,6 +600,45 @@ def _seed_closed_trade(
 
 
 class TestRunReviewEndToEnd:
+    @pytest.mark.parametrize(
+        ("failed_symbols", "expected_cell", "expected_alpha"),
+        [
+            ({"SPY", "QQQ"}, "Unavailable (0/2 symbols with usable data)", None),
+            ({"QQQ"}, "Unavailable (1/2 symbols with usable data)", None),
+            (set(), "+0.0% (measured)", 0.0),
+        ],
+    )
+    def test_benchmark_coverage_and_flat_return(
+        self, db_conn, tmp_path, monkeypatch, failed_symbols, expected_cell, expected_alpha,
+    ):
+        import pandas as pd
+        from strategies.health import benchmarks, reviewer
+
+        monkeypatch.setattr(reviewer, "benchmark_symbols_for", lambda _: ["SPY", "QQQ"])
+        monkeypatch.setattr(reviewer, "_nominal_sleeve_dollars", lambda _: 1_000.0)
+        monkeypatch.setattr(reviewer, "_load_envelope_for", lambda _: None)
+
+        def fetch(symbol, *args, **kwargs):
+            if symbol in failed_symbols:
+                raise OSError("Market data unavailable")
+            return pd.DataFrame({"open": [100, 100], "close": [100, 100]}), None
+
+        monkeypatch.setattr(benchmarks, "fetch_symbol", fetch)
+        path, [bundle] = run_review(
+            ReviewWindow(
+                period_start=date(2026, 5, 18), period_end=date(2026, 5, 25),
+                period_type="weekly",
+            ),
+            conn=db_conn,
+            output_dir=tmp_path / "reports",
+            state_path=tmp_path / "state.json",
+            strategies=["x"],
+        )
+        markdown = path.read_text()
+        assert f"| Benchmark return | {expected_cell} |" in markdown
+        assert bundle.edge.alpha == expected_alpha
+        assert ("| Alpha (vs benchmark) |" in markdown) == (expected_alpha is not None)
+
     def _seed_envelope(self, tmp_path: Path, strategy: str = "x"):
         """Write a minimal envelope file under tmp_path/envelopes/."""
         env_dir = tmp_path / "envelopes"

@@ -594,6 +594,11 @@ Path:
 
 - `_maybe_dispatch_substrate_stop_fill(...)` → `trade_logger.log_stop_fill(...)` (was `_process_stream_stop_fills`, removed 2026-08-14)
 
+Both the stream and broker-history paths use the committed stop row's
+realized P&L for sleeve accounting. Each broker stop order contributes at
+most once. When the ledger lacks an entry basis, sleeve P&L stays unavailable
+for the fill.
+
 Must write:
 
 - `stop_trigger_price` = active stop that actually triggered
